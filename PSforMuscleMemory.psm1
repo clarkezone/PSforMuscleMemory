@@ -1,20 +1,94 @@
 using namespace System.Management.Automation.Language
 
 $script:enabled = $false
+$script:sourceShell = 'Cmd'
 $script:originalEnter = $null
 $script:originalEditMode = $null
 $script:bindingName = 'PSforMuscleMemory-ValidateEnter'
-$script:bindingDescription = 'Translate supported cmd.exe muscle-memory commands'
+$script:bindingDescription = 'Translate supported muscle-memory commands'
 $script:whereInvalidPattern = '^[/-]|[\\/:\[\]"<>|\x00\r\n]'
 
 function ConvertTo-MuscleMemoryLiteral {
-    param([string] $Value, [string] $Usage)
+    param([string] $Value, [string] $Usage, [switch] $AllowAbsolutePath)
 
-    if ([string]::IsNullOrWhiteSpace($Value) -or $Value.StartsWith('/') -or $Value.StartsWith('-') -or
+    if ([string]::IsNullOrWhiteSpace($Value) -or (-not $AllowAbsolutePath -and $Value.StartsWith('/')) -or $Value.StartsWith('-') -or
         $Value.IndexOfAny([char[]]@("`0", "`r", "`n")) -ge 0) {
         throw $Usage
     }
     return "'" + ($Value -replace "['\u2018\u2019\u201A\u201B]", '$&$&') + "'"
+}
+
+function ConvertFrom-MuscleMemoryUnixCommand {
+    param([string] $Line)
+
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [Parser]::ParseInput($Line, [ref] $tokens, [ref] $parseErrors)
+    $commands = @($ast.FindAll({ param($node) $node -is [CommandAst] }, $true))
+    $attempts = @($commands | Where-Object {
+        $name = $_.GetCommandName()
+        if ($name -cin @('cat', 'pwd', 'grep', 'mv')) { return $true }
+        if ($name -cnotin @('ls', 'rm', 'cp')) { return $false }
+        $elements = @($_.CommandElements | Select-Object -Skip 1)
+        return @($elements | Where-Object { $_.Extent.Text.StartsWith('-') }).Count -gt 0
+    })
+    if ($attempts.Count -eq 0) { return $Line }
+
+    $usage = 'Unsupported bash/zsh shortcut. Use ls -la [path], grep pattern file, cat file, pwd, rm -rf path, cp -r source destination, or mv source destination. Use literal operands and one command without pipes or redirection.'
+    $command = $commands[0]
+    if ($parseErrors.Count -ne 0 -or $commands.Count -ne 1 -or
+        $command.InvocationOperator -ne [TokenKind]::Unknown -or
+        $Line.Trim() -cne $command.Extent.Text -or $command.Redirections.Count -ne 0) { throw $usage }
+
+    $elements = @($command.CommandElements | Select-Object -Skip 1)
+    $options = @()
+    $operands = @()
+    foreach ($element in $elements) {
+        if ($element -is [CommandParameterAst] -and $null -eq $element.Argument) {
+            $options += $element.Extent.Text
+        } elseif ($element -is [StringConstantExpressionAst]) {
+            if ($element.StringConstantType -eq [StringConstantType]::BareWord -and
+                ($element.Extent.Text -cne $element.Value -or
+                 $element.Value.StartsWith('~') -or $element.Value.IndexOfAny([char[]]@('*', '?', '[', ']', '\')) -ge 0)) { throw $usage }
+            $operands += ConvertTo-MuscleMemoryLiteral $element.Value $usage -AllowAbsolutePath
+        } else {
+            throw $usage
+        }
+    }
+
+    switch -CaseSensitive ($command.GetCommandName()) {
+        'ls' {
+            if ($options.Count -ne 1 -or $options[0] -cnotin @('-la', '-al') -or $operands.Count -gt 1) { throw $usage }
+            $path = if ($operands.Count -eq 0) { "'.'" } else { $operands[0] }
+            return "Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $path -Force"
+        }
+        'grep' {
+            if ($options.Count -ne 0 -or $operands.Count -ne 2) { throw $usage }
+            return "Microsoft.PowerShell.Utility\Select-String -CaseSensitive -Pattern $($operands[0]) -LiteralPath $($operands[1]) | Microsoft.PowerShell.Core\ForEach-Object { `$_.Line }"
+        }
+        'cat' {
+            if ($options.Count -ne 0 -or $operands.Count -ne 1) { throw $usage }
+            return "Microsoft.PowerShell.Management\Get-Content -LiteralPath $($operands[0])"
+        }
+        'pwd' {
+            if ($options.Count -ne 0 -or $operands.Count -ne 0) { throw $usage }
+            return 'Microsoft.PowerShell.Management\Get-Location'
+        }
+        'rm' {
+            if ($operands.Count -ne 1 -or -not (
+                ($options.Count -eq 1 -and $options[0] -cin @('-rf', '-fr')) -or
+                ($options.Count -eq 2 -and $options -ccontains '-r' -and $options -ccontains '-f'))) { throw $usage }
+            return "Microsoft.PowerShell.Management\Remove-Item -LiteralPath $($operands[0]) -Recurse -Force -WhatIf"
+        }
+        'cp' {
+            if ($options.Count -ne 1 -or $options[0] -cnotin @('-r', '-R') -or $operands.Count -ne 2) { throw $usage }
+            return "Microsoft.PowerShell.Management\Copy-Item -LiteralPath $($operands[0]) -Destination $($operands[1]) -Recurse -WhatIf"
+        }
+        'mv' {
+            if ($options.Count -ne 0 -or $operands.Count -ne 2) { throw $usage }
+            return "Microsoft.PowerShell.Management\Move-Item -LiteralPath $($operands[0]) -Destination $($operands[1]) -WhatIf"
+        }
+    }
 }
 
 function ConvertTo-MuscleMemoryOperand {
@@ -192,7 +266,12 @@ function Convert-MuscleMemoryEnvironmentArgument {
 
 function ConvertFrom-MuscleMemoryCommand {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][AllowEmptyString()][string] $Line)
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Line,
+        [ValidateSet('Cmd', 'Bash', 'Zsh')][string] $Shell = 'Cmd'
+    )
+
+    if ($Shell -ne 'Cmd') { return ConvertFrom-MuscleMemoryUnixCommand $Line }
 
     $tokens = $null
     $parseErrors = $null
@@ -274,7 +353,7 @@ $script:translator = ${function:ConvertFrom-MuscleMemoryCommand}
 function Invoke-MuscleMemoryLine {
     param([string] $Line, [scriptblock] $Replace, [scriptblock] $Accept)
 
-    $translated = & $script:translator $Line
+    $translated = & $script:translator $Line -Shell $script:sourceShell
     if ($translated -cne $Line) {
         & $Replace $translated
         return
@@ -284,9 +363,12 @@ function Invoke-MuscleMemoryLine {
 
 function Enable-PSforMuscleMemory {
     [CmdletBinding()]
-    param()
+    param([ValidateSet('Cmd', 'Bash', 'Zsh')][string] $Shell = 'Cmd')
 
-    if ($script:enabled) { return }
+    if ($script:enabled) {
+        if ($Shell -ne $script:sourceShell) { throw 'Disable PSforMuscleMemory before changing the source shell.' }
+        return
+    }
     $readLine = @(Get-Module PSReadLine)
     if ($readLine.Count -eq 0) {
         Import-Module PSReadLine -MinimumVersion 2.2 -ErrorAction Stop
@@ -333,6 +415,7 @@ function Enable-PSforMuscleMemory {
             [Console]::Error.WriteLine("PSforMuscleMemory: $($_.Exception.Message)")
         }
     }
+    $script:sourceShell = $Shell
     $script:enabled = $true
 }
 
